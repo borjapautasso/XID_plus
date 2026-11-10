@@ -3,7 +3,7 @@ from astropy.units import arcsec
 from astropy.wcs import WCS
 from astropy.io import fits
 import jax # Can remove after removing the old methods
-from scipy.ndimage import maximum_filter
+from scipy.ndimage import maximum_filter, map_coordinates
 import warnings
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -255,12 +255,11 @@ class Prior:
         # Feels weird to just do this always. Might make it optional
         self.cut_prior()
 
-    def set_prf(self, prf: NDArray, prf_x: NDArray, prf_y: NDArray) -> None:
+    def set_prf(self, prf: NDArray, prf_x: NDArray, prf_y: NDArray, oversample_ratio) -> None:
         """
         Sets the point response function (PRF) array and its coordinate axes.
 
-        The PRF must currently be a square array, with an odd side length, have its peak at the
-        central pixel, and be sampled at the map pixel scale.
+        The PRF must be a square array, with an odd side length.
 
         Parameters
         ----------
@@ -277,15 +276,7 @@ class Prior:
             If ``prf`` is not square, its peak is not in its central pixel, or if either ``prf_x``
             or ``prf_y`` are not evenly spaced in map pixels
         """
-        # NOTE: Pointing matrix assumes the PSF array is a uniform square in map pixel units
-        # i.e. np.diff(prf_{x,y}) == -1 everywhere, and prf.shape[0] == prf.shape[1]
-        # Also assumes the peak of the PSF is in it's centre.
-
-        # At some point it'll be worth fixing the PSF when that is not the case: padding the axes
-        # or changing those assumptions.
-        # For now just raise not implemented.
-
-        # Equal axes length.
+        # Force equal axes length.
         if prf.shape[0] != prf.shape[1]:
             raise NotImplementedError("PSF must have equal axis lengths.")
 
@@ -293,22 +284,13 @@ class Prior:
         if prf.shape[0] % 2 == 0:
             raise NotImplementedError("PSF array length but have odd length (to have a central pixel)")
 
-        # Peak is in centre
-        if np.nanmax(prf) != prf[prf.shape[0]//2, prf.shape[0]//2]:
-            raise NotImplementedError("PSF peak must be in its centre.")
-
-        # In map pixels
-        if np.any(np.abs(np.diff(prf_x)) != 1) or np.any(np.abs(np.diff(prf_y)) != 1):
-            raise NotImplementedError("PSF array must be in map pixels.")
+        # TODO need to force peak = 1 since im now allowing oversampled prfs
 
         # NOTE: it would be possible to create the x and y axes ourselves, and just ask for the prf and the prf_pixscale.
         self.prf = prf
-        self.prf_x = prf_x
+        self.prf_x = prf_x  # NOTE this is currently only used by legacy, so it should be removed evenetually
         self.prf_y = prf_y
-
-        # TODO: Pointing matrix assumes the prf is stored in map pixel coordinates.
-        # We need to enforce this logic here, downsampling if needed.
-        # If the PRF is downsampled compared to the map, probably just raise a chunky error cos wtf
+        self.prf_oversample_ratio = oversample_ratio
 
     def set_bkg(self, mu: float, sigma: float) -> None:
         """
@@ -586,141 +568,152 @@ class Prior:
 
         self.flux_upper[update_mask] = max_vals[update_mask]/max_prf_response[update_mask] + bkg_term
 
-    def compute_pointing_matrix(self, pad: int = 2, chunk: int = 5000, subpix: bool = True) -> None:
+    def compute_pointing_matrix(self,
+                                thresh: float|None = 1e-3,
+                                chunk: int = 5000,
+                                subpix: bool = True,
+                                ) -> None:
         """
         Compute sparse pointing matrix.
 
-        For each source, samples the PRF over a fixed window of the map around it, keeping pixels
-        where the beam exceeds 1e-3 (``keep_thresh``) times its peak.
-        Results are stored in ``self.amat_data``/``self.amat_row``/``self.amat_col``, where source
+        For each source, bilinearly interpolate the PRF, keeping pixels where the beam strength
+        is at least ``thresh`` times the PRF peak strength.
+        Results are stored in ``amat_data``/``amat_row``/``amat_col``, where source
         ``amat_col[i]`` with flux F contributes ``amat_data[i] * F`` to map pixel ``amat_row[i]``.
-        ``amat_col`` and ``amat_row`` index based on the catalogue and map pixel lists respectively.
+        ``amat_col`` and ``amat_row`` index based on the catalogue (e.g. ``src_x``) and map pixel
+        lists (e.g. ``map_x``) respectively.
 
-        The interpolation is done manually for improved performance in both compute time and memory
-        efficiency due to the separation of each independent axis.
-        The latest publicly available method used ``scipy.interpolate``'s ``griddata`` with
-        ``method = nearest``, i.e. did not interpolate.
-        Private build used ``RegularGridInterpolator`` with ``method = 'linear'`` which proved far
-        faster than ``griddata``, but is still slower than the manual method as per above.
+        The PRF may be oversampled relative to the map, with ``prf_oversample_ratio`` samples per
+        map pixel (see ``set_prf``).
 
-        The PRF is trimmed to pixels above 1e-4 (``prf_thresh``) of its peak before interpolation.
-        This reduces the number of pixels to look into, but also allows sufficient padding for
-        the pixel trim via ``keep_thresh`` later.
-
-        ``subpix`` takes into account the subpixel position of sources, rather than assuming it is
-        in the centre of its pixel. This allows usage with both simple (i.e. SIDES) and more
-        sophistated/real map makers.
-
-        ``pad`` allows for sources slightly outside the kept map grid (i.e. those introduced from
-        the ``expand_fwhm`` padding) to be computed correctly.
-
-        Changes:
-         - Trimmed PRF to above ``prf_thresh`` of the peak.
-         - Manual bilinear interpolation.
-         - Consistently keep only those pixels above ``keep_thresh`` times the peak of the PRF.
-           Original method trimmed based on the maximum pixel within the map. For sources outside
-           the tile (i.e. with no corresponding map pixel), the brightest pixel in the map isn't
-           the beam peak, resulting in the cut keeping more of the wings.
+        Before interpolating, the PRF is cut to one pixel beyond the furthest kept point. If the
+        PRF strength is still at or above the threshold at the edge of the PRF array, it is
+        treated as zero beyond its array (i.e. padded with a ring of zeroes before interpolating).
 
         Parameters
         ----------
-        pad : int, optional
-            How many pixels on either side of the window to be added. Provides margin on the PRF
-            cut, alongside the subpixel calculation. Defaults to 2 pixels.
+        thresh : float or None, optional
+            Fraction of the PRF peak at or above which a pixel is kept, in the range [0, 1]. A
+            value of None keeps every non-zero contribution from the whole PRF array, including
+            negative values. Defaults to 1e-3.
         chunk : int, optional
             How many sources are processed per batch. For sufficiently large values (>1,000)
             runtime is independent of it. Too low or too high values may cause performance loss
             from Python overheads and memory issues respectively. Defaults to 5,000.
         subpix : bool, optional
-            Whether to treat a source's position to be defined at subpixel accuracy. If False,
-            sources are treated as being in the exact centre of their pixel. Defaults to True.
+            Whether to use the subpixel position of each source. If False, sources are treated as
+            sitting at the exact centre of their pixel, as in simple map makers (e.g. SIDES).
+            Defaults to True.
 
         Raises
         ------
         RuntimeError
             If either the catalogue or the PRF have not been set.
         ValueError
-            If there are no sources within the lookup grid.
+            If ``thresh`` is neither within [0, 1] nor None, or if there are no sources close
+            enough to contribute to the map.
+
+        Warns
+        -----
+        UserWarning
+            If the PRF array ends before the beam drops below ``thresh`` (for ``thresh`` > 0), or
+            if some sources lie too far outside the map to contribute to it.
         """
         if not hasattr(self, "src_x"):
             raise RuntimeError(
-                "Prior catalogue has not been set. "
-                "It must be set with `set_catalogue` beforehand.")
+                "Prior catalogue has not been set. Set with `set_catalogue` beforehand.")
 
         if not hasattr(self, "prf"):
             raise RuntimeError(
-                "PRF has not been set. "
-                "It must be with `set_prf` beforehand.")
+                "PRF has not been set. Set with `set_prf` beforehand.")
 
-        # NOTE
-        # More than likely these two should just be constants but idk
-        # Value at which to trim the PRF. Needs to be larger than `keep_thresh`
-        prf_thresh = 1e-4
-        # A source is counted as contributing towards a pixel if its prf at that pixel is > 1e-3 its peak.
-        keep_thresh = 1e-3
+        if thresh is not None and not 0 <= thresh <= 1:
+            raise ValueError(f"`thresh` must either be within [0, 1] or None, got {thresh}.")
 
-        # NOTE THIS ASSUMES THE PIXEL SCALE OF THE PSF IS THE SAME AS THE PIXEL SCALE OF THE MAP.
-        # SHOULD MAKE A THING IN SET_PRF OF THAT LOGIC, AND MANUALLY CONVERT IF NOT?
+        #####
+        # Trim down the PRF
+        #####
+        # Since we allow oversampling, there are now two pixel units: map and PRF pixels.
+        # `keep_radius`, `trim_radius`, and `array_radius` are Chebyshev radii in PRF pixels.
+        # `window_radius` and `offset` are in map pixels.
+        # `r` converts between the two.
+
         prf = self.prf
+        r = self.prf_oversample_ratio
 
-        # Radii (in map pixels) at which the beam drops below each threshold.
-        # Calculates the 'Chebyshev' distance, to give enough area for the window later on.
-        peak_iy, peak_ix = prf.shape[0] // 2, prf.shape[1] // 2
-        peak = prf[peak_iy, peak_ix]
+        # Get centre of the PRF, forced from `set_prf` to be the centre of an odd-sized square.
+        # `array_radius` is the half-width of the array
+        centre_iy, centre_ix = prf.shape[0] // 2, prf.shape[1] // 2
+        array_radius = min(centre_ix, centre_iy)
 
+        # Get threshold value, relative to the PRF max
+        if thresh is None:
+            cut = None
+        else:
+            cut = prf.max() * thresh
+
+        # Chebyshev distance of every PRF pixel from its centre. Chebyshev treats diagonals as same
+        # distance as orthogonal (i.e. all 8 neighbours of a pixel are the same distance away).
         cell_iy, cell_ix = np.indices(prf.shape)
-        cell_radius = np.maximum(np.abs(cell_iy - peak_iy), np.abs(cell_ix - peak_ix))
+        cell_radius = np.maximum(np.abs(cell_iy - centre_iy), np.abs(cell_ix - centre_ix))
 
-        trim_radius = int(cell_radius[prf > peak * prf_thresh].max())
-        keep_radius = int(cell_radius[prf > peak * keep_thresh].max())
+        # Furthest distance between a PRF point above the threshold, and the centre.
+        # If `thresh` is None, use the entire PRF.
+        if cut is None:
+            keep_radius = array_radius
+        else:
+            keep_radius = int(cell_radius[prf >= cut].max())
 
-        # Trim PRF so it looks over a smaller set of pixels
-        trim_x = slice(peak_ix - trim_radius, peak_ix + trim_radius + 1)
-        trim_y = slice(peak_iy - trim_radius, peak_iy + trim_radius + 1)
+        # Since we are doing bilinear interpolation between the pixels, there needs to be one more
+        # pixel beyond the threshold, as it needs all four pixels to be populated.
+        trim_radius = keep_radius + 1
 
-        # Stores the PRF contiguously in memory. No idea how much faster tbh but meh
-        prf = np.ascontiguousarray(prf[trim_y, trim_x])
-        prf_ny, prf_nx = prf.shape
+        # Ensure the supplied PRF array is big enough to do the bilinear interpolation.
+        # If not, pads with a ring of zeroes.
+        if trim_radius <= array_radius:
+            prf = prf[centre_iy - trim_radius: centre_iy + trim_radius + 1,
+                      centre_ix - trim_radius: centre_ix + trim_radius + 1]
+        else:
+            # No spurious warning if doing whole array on purpose.
+            if thresh is not None and thresh > 0:
+                warnings.warn("PRF array runs out before `thresh` reached. "
+                              "Treating as zero beyond defined array. "
+                              "Fix by either supplying a larger array or raising `thresh`.")
+            prf = np.pad(prf, 1)
 
-        # The radius (in map pixels) at which the PRF falls below the `keep` limit, with some padding just in case.
-        window_radius = keep_radius + pad
+        # Copy onto one contiguous array in memory, faster lookup for slicing/interpolation.
+        prf = np.ascontiguousarray(prf)
+
+        #####
+        # Setup window of map pixels to evaluate
+        #####
+
+        # Smallest radius, in map pixels, covering the trimmed PRF for any subpixel position
+        window_radius = int(np.floor(trim_radius / r + 0.5))
         window_nx = window_ny = 2 * window_radius + 1
 
-        # Look up table.
-        # Map pixel [y, x] -> row index into the cut-down pixel list. If pixel is not in the tile, set to -1.
-        # The padding means sources slightly outside of the map (e.g. from expand_fwhm) are still accounted for.
-
-        # Pad by a full window, needed for sliding_window_view
-        grid_pad = window_nx
-
-        index_grid, x_origin, y_origin = self.build_pix_grid(np.arange(self.npix), -1, grid_pad)
+        # Lookup table:
+        # Map pixel [y, x] -> index into the map pixel lists. Set to -1 if not in the tile.
+        # Padding by a full window allows for any source whose footprint overlaps with the map at
+        # any point to still be included, and is needed for `sliding_window_view`.
+        index_grid, x_origin, y_origin = self.build_pix_grid(np.arange(self.npix), -1, window_nx)
         grid_height, grid_width = index_grid.shape
 
-        # This is basically some fancy slicing, which is far quicker than normaly Python slicing
-        # As mentioned above, need to pad by a whole window width because the window view onnly looks at pixels where there is a full window to view.
-        #
-        # 3x3 grid:
-        # [1,2,3]
-        # [4,5,6]
-        # [7,8,9].
-        # Assuing window is a 2x2
-        # window[0,0] is:
-        # [1,2]
-        # [4,5]
-        # window[0,1]:
-        # [2,3]
-        # [5,6]
-        # etc. The window index specifies the index of the top left of the window
-        # However window[2,2], or window[0,2], or window[2,0] would not exist, since there is not a full window for them.
+        # `sliding_window_view` is just some fancy slicing, and faster than the alternative.
+        # `windows[j, i]` is a read-only view of the (`window_ny`, `window_nx`) block of
+        # `index_grid` whose top left corner is at [j, i]. Since it's a view (i.e. no copies), it's
+        # cheap. Windows only exist where a full window exists, hence the previous padding.
         windows = sliding_window_view(index_grid, (window_ny, window_nx))
 
-        # BASE PRF INDECES (?)
-        # Accounts for the origin of the window being funky cos of the padding.
-        base_x = np.arange(window_nx) - window_radius + trim_radius
-        base_y = np.arange(window_ny) - window_radius + trim_radius
+        # Map pixel offset of each row/col from the source's central pixel
+        offset = np.arange(window_nx) - window_radius
 
-        # Per source position.
-        # If `subpix`, accounts for subpixel position in source coordinates
+        #####
+        # Source positions
+        #####
+
+        # Each window is centred on the source's full (i.e. rounded) pixel. `sub_x/y` is the
+        # subpixel remainder.
         src_xi = np.rint(self.src_x).astype(int)
         src_yi = np.rint(self.src_y).astype(int)
 
@@ -735,103 +728,79 @@ class Prior:
         corner_x = src_xi - window_radius - x_origin
         corner_y = src_yi - window_radius - y_origin
 
-        # Account for sources that may fall outside of the window entirely.
-        # By default numpy would wrap around. No bueno.
-        on_grid = (corner_x >= 0) & (corner_x + window_nx < grid_width) & (corner_y >= 0) & (corner_y + window_ny < grid_height)
+        # Account for sources whose window doesn't fit on the grid. Since the grid is padded by a
+        # whole window length, those sources are too far away to meaningfully contribute (i.e.
+        # accounting for `thresh`) to any map pixel.
+        # Without this, numpy indexing would wrap around.
+        on_grid = ((corner_x >= 0) & (corner_x + window_nx <= grid_width)
+                   & (corner_y >= 0) & (corner_y + window_ny <= grid_height))
 
         if np.any(~on_grid):
             warnings.warn(
-                f"{np.sum(~on_grid)} sources dropped from the pointing matrix. "
-                "Their windows fall outside the padded grid. Consider increasing the pad size."
-                )
-
-        keep_cut = peak * keep_thresh
+                f"{np.sum(~on_grid)} sources dropped from the pointing matrix. They lie too far "
+                f"outside the map for their beam (down to {thresh = }) to reach any map pixel")
 
         src_idx = np.flatnonzero(on_grid)
 
         if src_idx.size == 0:
-            raise ValueError("There are no sources whose window falls within the padded grid.")
+            raise ValueError(
+                "There are no sources that lie close enough to the map to contribute. "
+                "There may be a coordinate or catalogue problem")
+
+        #####
+        # Batched bilinear interpolation
+        #####
 
         amat_row = []
         amat_col = []
         amat_data = []
 
         for lo in range(0, src_idx.size, chunk):
-            # Batched bilinear interpolation of the PRF, calculated manually.
-            # It is much faster (if far less readable :/) to not use RegularGridInterpolator.
-            # Effectively our grid can be separated onto its x and its y components, whereas RGI
-            # always stores it as 2D.
-
             batch = src_idx[lo:lo + chunk]
 
-            # Sample coordinates for this batch, accounting for window padding and subpixel position
-            sample_x = base_x[None, :] - sub_x[batch][:, None]
-            sample_y = base_y[None, :] - sub_y[batch][:, None]
+            # Sample positions (in PRF samples) of every window pixel, shape (batch, window_y, window_x).
+            sample_x = trim_radius + (offset[None, :] - sub_x[batch][:, None]) * r
+            sample_y = trim_radius + (offset[None, :] - sub_y[batch][:, None]) * r
 
-            # Check which samples have valid PRF data. For bilinear interpolation, it requires the
-            # four surrounding pixels to exist, hence the [0,nx-1] logic
-            in_prf_x = (sample_x >= 0) & (sample_x <= prf_nx - 1)
-            in_prf_y = (sample_y >= 0) & (sample_y <= prf_ny - 1)
+            sample_x = np.broadcast_to(sample_x[:, None, :], (batch.size, window_ny, window_nx))
+            sample_y = np.broadcast_to(sample_y[:, :, None], (batch.size, window_ny, window_nx))
 
-            # Find which cell a source falls in, and the subpixel distance
-            cell_x0 = np.floor(sample_x).astype(np.int64)
-            cell_y0 = np.floor(sample_y).astype(np.int64)
+            # Bilinear interpolation. Samples outside the PRF are 0.
+            footprint = map_coordinates(prf, [sample_y, sample_x], order = 1,
+                                        mode = "constant", cval = 0.)
 
-            frac_x = sample_x - cell_x0
-            frac_y = sample_y - cell_y0
-
-            # Account for edge sources, without masking which would distort the shape.
-            # Allows interpolation to not fail for edge sources, they will later be masked via in_prf
-            np.clip(cell_x0, 0, prf_nx - 2, out=cell_x0)
-            np.clip(cell_y0, 0, prf_ny - 2, out=cell_y0)
-
-            # Add axes so they can be broadcast. More memory efficient
-            col = cell_x0[:, None, :]
-            row = cell_y0[:, :, None]
-
-            wgt_x1 = frac_x[:, None, :]
-            wgt_y1 = frac_y[:, :, None]
-
-            wgt_x0 = 1.0 - wgt_x1
-            wgt_y0 = 1.0 - wgt_y1
-
-            # Manual bilinear interplation. First in x, then in y
-            lower = prf[row, col] * wgt_x0
-            lower += prf[row, col + 1] * wgt_x1
-            upper = prf[row + 1, col] * wgt_x0
-            upper += prf[row + 1, col + 1] * wgt_x1
-
-            footprint = lower * wgt_y0
-            footprint += upper * wgt_y1
-            del lower, upper
-
-            # Mask out the points that failed the edge case (i.e. the ones that were clipped)
-            footprint *= in_prf_y[:, :, None] & in_prf_x[:, None, :]
-
-            # Row index of the map pixels for each window. Masked or missing values have -1
+            # Map pixel index for every window position. -1 where there is no map pixel.
             window = windows[corner_y[batch], corner_x[batch]]
 
-            # Keep those pixels where the beam strength is above the amplitude cut and the
-            # map pixel exists
-            keep = (footprint > keep_cut) & (window >= 0)
+            # For `thresh` = None, keeps every non-zero contribution, including negative
+            # PRF values from e.g. filtered beam. Otherwise, keep pixels at or above the threshold
+            # cut, removing the padded zeroes if needed.
+            if cut is None:
+                keep = (footprint != 0) & (window >= 0)
+            else:
+                keep = (footprint >= cut) & (footprint > 0) & (window >= 0)
 
-            # Number of surviving pixels per source
+            # Boolean indexing flattens in C order (source, y, x).
+            # All of one source's entries are therefore contiguous, so can just use np.repeat
             counts = keep.sum(axis=(1, 2))
 
-            # Boolean indexing flattens in C order (source-major; source, y, x).
-            # All of one source's entries are contiguous, hence np.repeat
             amat_data.append(footprint[keep])           # PRF strength
-            amat_row.append(window[keep])               # Pixel index
+            amat_row.append(window[keep])               # Map pixel index
             amat_col.append(np.repeat(batch, counts))   # Source index
-
-            # Source amat_col[i] contributes amat_data[i]*src_flux to map pixel amat_row[i]
-            # col indexes the source lists, row indexes the pixel list
 
         self.amat_data = np.concatenate(amat_data)
         self.amat_row = np.concatenate(amat_row)
         self.amat_col = np.concatenate(amat_col)
 
-    def _compute_pointing_matrix_original(self):
+    def _compute_pointing_matrix_original(self, subpix: bool = True):
+        """
+        Legacy copy of the original version, kept for speed comparisons only.
+        `griddata` rebuilds the grid every time, and triangulates rather than using bilinear
+        interpolation.
+        Threshold is relative to the brightest pixel it contributes to, rather than using the peak
+        directly.
+        Editted to optionally allow for subpix precision.
+        """
         from scipy import interpolate
         paxis1, paxis2 = self.prf.shape
 
@@ -839,11 +808,16 @@ class Prior:
         amat_col = np.array([], dtype=int)
         amat_data = np.array([])
 
-        centre = paxis1 // 2
-
         for s in range(self.nsrc):
-            dx = -np.rint(self.src_x[s]).astype(int) + self.prf_x[paxis1//2] + self.map_x
-            dy = -np.rint(self.src_y[s]).astype(int) + self.prf_y[paxis2//2] + self.map_y
+            if subpix:
+                src_x = self.src_x[s]
+                src_y = self.src_y[s]
+            else:
+                src_x = np.rint(self.src_x[s])
+                src_y = np.rint(self.src_y[s])
+
+            dx = -src_x + self.prf_x[paxis1 // 2] + self.map_x
+            dy = -src_y + self.prf_y[paxis2 // 2] + self.map_y
 
             prf_x = self.prf_x
             prf_y = self.prf_y
@@ -869,7 +843,12 @@ class Prior:
         self.amat_col = amat_col
         self.amat_data = amat_data
 
-    def _compute_pointing_matrix_v2(self):
+    def _compute_pointing_matrix_v2(self, subpix: bool = True):
+        """
+        Legacy copy of the first improved version (i.e. v2).
+        Moved from `griddata` to `RegularGridInterpolator` i.e. bilinear.
+        Editted to optionally allow for subpix precision.
+        """
         from scipy.interpolate import RegularGridInterpolator
 
         paxis1, paxis2 = self.prf.shape
@@ -878,12 +857,16 @@ class Prior:
         amat_col = []
         amat_data = []
 
-        centre1 = paxis1 // 2
-        centre2 = paxis2 // 2
-
         for s in range(self.nsrc):
-            dx = -np.rint(self.src_x[s]).astype(int) + self.prf_x[paxis1//2] + self.map_x
-            dy = -np.rint(self.src_y[s]).astype(int) + self.prf_y[paxis2//2] + self.map_y
+            if subpix:
+                src_x = self.src_x[s]
+                src_y = self.src_y[s]
+            else:
+                src_x = np.rint(self.src_x[s])
+                src_y = np.rint(self.src_y[s])
+
+            dx = -src_x + self.prf_x[paxis1 // 2] + self.map_x
+            dy = -src_y + self.prf_y[paxis2 // 2] + self.map_y
 
             prf_x = self.prf_x
             prf_y = self.prf_y
@@ -913,6 +896,15 @@ class Prior:
 
     def _compute_pointing_matrix_v3(self, pad=2):
         """
+        Legacy version of v3, kept only for speed comparisons.
+
+        Originally, moved the RGI grid builder outside, by forcing no subpix.
+        It also moved from evaluating the entire map, to evaluating only a window of it.
+
+        If this had subpix, it would basically be the modern version modulo a few smallish tweaks,
+        like the interpolator, the threshold, batching vs per source, and oversampling.
+
+        ------
         Compute the sparse pointing matrix.
 
         Equivalent to ``compute_pointing_matrix_v2`` but restricted to a fixed window around
@@ -1044,104 +1036,6 @@ class Prior:
             self.amat_data = np.array([], dtype=float)
             self.amat_row = np.array([], dtype=np.int64)
             self.amat_col = np.array([], dtype=np.int64)
-
-    def _compute_pointing_matrix_jax(self, batch_size = 1024, pad = 2):
-        import jax.numpy as jnp
-        from jax import lax
-        from jax.scipy.ndimage import map_coordinates
-
-        paxis1, paxis2 = self.prf.shape
-        centre1 = int(round((paxis1 - 1) / 2))
-        centre2 = int(round((paxis2 - 1) / 2))
-
-        pindx_np = np.asarray(self.prf_x, dtype=np.float64)
-        pindy_np = np.asarray(self.prf_y, dtype=np.float64)
-        x0, dxs = float(pindx_np[0]), float(pindx_np[1] - pindx_np[0])
-        y0, dys = float(pindy_np[0]), float(pindy_np[1] - pindy_np[0])
-        x_max, y_max = float(pindx_np[-1]), float(pindy_np[-1])
-
-        # fixed window size (image pixels) that comfortably covers the PRF footprint
-        nwx = int(np.ceil(x_max - x0)) + 1 + 2 * pad
-        nwy = int(np.ceil(y_max - y0)) + 1 + 2 * pad
-
-        # --- build a padded lookup grid: image pixel (y, x) -> row index into
-        # sx_pix/sy_pix/sim, or -1 if that pixel isn't in the cut-down tile ---
-        sx_pix_int = np.rint(self.map_x).astype(np.int64)
-        sy_pix_int = np.rint(self.map_y).astype(np.int64)
-        x_min, x_max_img = sx_pix_int.min(), sx_pix_int.max()
-        y_min, y_max_img = sy_pix_int.min(), sy_pix_int.max()
-
-        half_x = nwx // 2 + 1
-        half_y = nwy // 2 + 1
-
-        grid_w = (x_max_img - x_min) + 1 + 2 * half_x
-        grid_h = (y_max_img - y_min) + 1 + 2 * half_y
-
-        index_grid_np = np.full((grid_h, grid_w), -1, dtype=np.int32)
-        gx = sx_pix_int - x_min + half_x
-        gy = sy_pix_int - y_min + half_y
-        index_grid_np[gy, gx] = np.arange(self.npix, dtype=np.int32)
-
-        index_grid = jnp.asarray(index_grid_np)
-        prf = jnp.asarray(self.prf, dtype=jnp.float32)
-        pindx = jnp.asarray(self.prf_x, dtype=jnp.float32)
-        pindy = jnp.asarray(self.prf_y, dtype=jnp.float32)
-        sx = jnp.asarray(self.src_x, dtype=jnp.float32)
-        sy = jnp.asarray(self.src_y, dtype=jnp.float32)
-
-        def single_source(sx_s, sy_s):
-            x_img_start = jnp.rint(sx_s).astype(jnp.int32) - nwx // 2
-            y_img_start = jnp.rint(sy_s).astype(jnp.int32) - nwy // 2
-
-            grid_x_start = x_img_start - x_min + half_x
-            grid_y_start = y_img_start - y_min + half_y
-
-            # NB: dynamic_slice clips the start so the slice stays in bounds;
-            # the padding (half_x/half_y) is sized so that never happens for
-            # sources actually inside the cut-down tile.
-            window = lax.dynamic_slice(index_grid, (grid_y_start, grid_x_start), (nwy, nwx))
-
-            local_x = x_img_start + jnp.arange(nwx)
-            local_y = y_img_start + jnp.arange(nwy)
-            xx, yy = jnp.meshgrid(local_x, local_y)
-
-            dx = -jnp.rint(sx_s) + pindx[centre1] + xx
-            dy = -jnp.rint(sy_s) + pindy[centre2] + yy
-
-            good = (dx >= 0) & (dx <= x_max) & (dy >= 0) & (dy <= y_max) & (window >= 0)
-
-            idx_x = (dx - x0) / dxs
-            idx_y = (dy - y0) / dys
-            vals = map_coordinates(prf, [idx_y, idx_x], order=1, mode='constant', cval=0.0)
-
-            return vals, good, window
-
-        batched_fn = jax.jit(jax.vmap(single_source))
-
-        amat_row = []
-        amat_col = []
-        amat_data = []
-
-        for i in range(0, self.nsrc, batch_size):
-            j = min(i + batch_size, self.nsrc)
-            vals, good, window = batched_fn(sx[i:j], sy[i:j])
-            vals = np.asarray(vals).reshape(j - i, -1)
-            good = np.asarray(good).reshape(j - i, -1)
-            window = np.asarray(window).reshape(j - i, -1)
-
-            vals_masked = np.where(good, vals, -np.inf)
-            row_max = vals_masked.max(axis=1)
-            thresh = row_max / 1.0e3
-            keep = good & (vals > thresh[:, None])
-
-            src_idx, win_idx = np.nonzero(keep)
-            amat_data.append(vals[src_idx, win_idx])
-            amat_row.append(window[src_idx, win_idx])
-            amat_col.append(src_idx + i)
-
-        self.amat_data = np.concatenate(amat_data)
-        self.amat_row = np.concatenate(amat_row).astype(np.int64)
-        self.amat_col = np.concatenate(amat_col).astype(np.int64)
 
     def _compute_upper_lims_original(self):
         """
