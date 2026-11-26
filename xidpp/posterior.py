@@ -29,6 +29,6 @@ class Posterior:
 
     def merge_chains(self, site):
         # (nchain, nsample) -> (nchain * nsample)
-        # (nchain, nsample, nsrc) -> (nchain * nsample, nsrcsw)
+        # (nchain, nsample, nsrc) -> (nchain * nsample, nsrc)
 
         return self.samples[site].reshape(-1, *self.samples[site].shape[2:])

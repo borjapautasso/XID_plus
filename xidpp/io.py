@@ -45,6 +45,6 @@ def pickle_dump(content, filename):
         pickle.dump({**content, "version": git_version()}, f)
 
 
-def picle_load(filename):
+def pickle_load(filename):
     with open(f"{filename}.pkl", "rb") as f:
-        pickle.load(f)
+        return pickle.load(f)
