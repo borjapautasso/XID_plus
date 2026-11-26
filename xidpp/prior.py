@@ -8,7 +8,7 @@ import warnings
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from xidpp import moc_routines
-from numpy.typing import NDArray
+from numpy.typing import NDArray, ArrayLike
 from pymoc import MOC
 
 
@@ -162,6 +162,8 @@ class Prior:
             z_mu: NDArray|None = None,
             z_sigma: NDArray|None = None,
             moc: MOC|None = None,
+            cat_moc_order: int = 11,
+            pad_moc_order: int = 13,
         ) -> None:
         """
         Create prior source catalogue, containing the properties of the sources that XID+ will fit.
@@ -194,6 +196,12 @@ class Prior:
             Standard deviation on the redshift of each source.
         moc : pymoc.MOC, optional
             Pymoc MOC object covering the catalogue.
+        cat_moc_order : int, optional
+            HEALPix order of the MOC built from the catalogue. Ignored if ``moc`` is given.
+            Defaults to 11.
+        pad_moc_order : int, optional
+            HEALPix order of padding ring around the MOC. Use -1 for no padding. Ignored if ``moc``
+            is given. Defaults to 13.
 
         Raises
         ------
@@ -217,7 +225,9 @@ class Prior:
         src_x, src_y = self.wcs.wcs_world2pix(ra, dec, 0)
 
         if moc is None:
-            cat_moc = moc_routines.create_moc_from_cat(ra, dec)
+            cat_moc = moc_routines.create_moc_from_cat(ra, dec,
+                                                       order = cat_moc_order,
+                                                       padding_order = pad_moc_order)
         else:
             cat_moc = moc
 
@@ -253,7 +263,8 @@ class Prior:
             self.moc = cat_moc
 
         # Feels weird to just do this always. Might make it optional
-        self.cut_prior()
+        if moc is not None:
+            self.cut_prior()
 
     def set_prf(self, prf: NDArray, prf_x: NDArray, prf_y: NDArray, oversample_ratio) -> None:
         """
@@ -447,6 +458,37 @@ class Prior:
         """
         self.cut_map(expand_fwhm)
         self.cut_catalogue(expand_fwhm)
+
+    def cut_to_healpix(self,
+                       order: int,
+                       pixels: ArrayLike,
+                       padding_order: int = 11,
+                       expand_fwhm: bool = False,
+                       ) -> None:
+        """
+        Cut down prior map and catalogue to a given HEALPix pixel(s), plus an optional padding.
+
+        Replaces ``moc``, and calls cut_prior.
+
+        Parameters
+        ----------
+        order : int
+            HEALPix order of ``pixels``.
+        pixels : array_like of int
+            HEALPix pixel index (or indeces) of the tile(s) to cut to.
+        padding_order : int, optional
+            HEALPix order of the padding ring. Value of -1 sets no padding. Defaults to 11.
+        expand_fwhm : bool, optional
+            Whether to expand by a FWHM when cutting the prior. Defaults to False.
+        """
+        moc = moc_routines.create_moc_from_healpix(order, pixels, padding_order = padding_order)
+
+        if hasattr(self, "moc"):
+            self.moc = self.moc.intersection(moc)
+        else:
+            self.moc = moc
+
+        self.cut_prior(expand_fwhm)
 
     def build_pix_grid(self, values: NDArray, fill: int|float, pad: int = 0) -> tuple[NDArray, int, int]:
         """
@@ -890,9 +932,9 @@ class Prior:
                 amat_row.append(np.arange(self.npix, dtype = int)[good][keep])
                 amat_col.append(np.full(keep.sum(), s)) #
 
-        self.amat_row = amat_row
-        self.amat_col = amat_col
-        self.amat_data = amat_data
+        self.amat_data = np.concatenate(amat_data)
+        self.amat_row = np.concatenate(amat_row)
+        self.amat_col = np.concatenate(amat_col)
 
     def _compute_pointing_matrix_v3(self, pad=2):
         """
