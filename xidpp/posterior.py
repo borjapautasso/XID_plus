@@ -1,6 +1,6 @@
 from xidpp.prior import Prior
 import numpy as np
-from numpyro.diagnostics import summary
+from numpyro.diagnostics import summary, print_summary
 from numpyro.infer import MCMC
 
 
@@ -32,3 +32,7 @@ class Posterior:
         # (nchain, nsample, nsrc) -> (nchain * nsample, nsrc)
 
         return self.samples[site].reshape(-1, *self.samples[site].shape[2:])
+
+    def print_summary(self, prob: float = 0.9) -> None:
+        print_summary(self.samples, prob = prob, group_by_chain = True)
+        print(f"Number of divergences: {int(self.divergences.sum())}")
