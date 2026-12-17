@@ -8,7 +8,7 @@ from numpyro.infer import MCMC, NUTS
 from xidpp.prior import Prior
 from xidpp.posterior import Posterior
 import numpy as np
-from numpy.typing import NDArray, ArrayLike
+from numpy.typing import NDArray
 from numpy.random import Generator
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
@@ -123,7 +123,7 @@ class NoiseModel(ABC):
 
     def __post_init__(self) -> None:
         if not np.isfinite(self.conf_scale) or self.conf_scale <= 0:
-            raise ValueError(f"`conf_scale` must be positive, finite number. {self.conf_scale = }")
+            raise ValueError(f"`conf_scale` must be a positive, finite number. {self.conf_scale = }")
 
     def __call__(self, prior: Prior, model_map: jax.Array) -> None:
         """Sample `sigma_conf` and add the map log likelihood to the model."""
@@ -181,12 +181,10 @@ class GaussianNoise(NoiseModel):
 # class LowRankSomething(NoiseModel):
 
 
-# Foreground Models
+# Background Models
 @dataclass(frozen = True, kw_only = True)
 class Background(ABC):
     """Base class for backgrounds (any map component other than the sources)."""
-    # Not sure I love the idea of it being called foreground and the main use case for it being the background..
-    # But also if its background and contains a cirrus/foreground thing its also fucked!
 
     @abstractmethod
     def __call__(self, prior: Prior) -> jax.Array:
@@ -195,6 +193,7 @@ class Background(ABC):
     @abstractmethod
     def predict(self, prior: Prior, posterior: Posterior) -> NDArray:
         """Contirbution for each posterior draw"""
+
 
 @dataclass(frozen = True, kw_only = True)
 class ConstantBackground(Background):
@@ -207,7 +206,7 @@ class ConstantBackground(Background):
         if not hasattr(prior, "bkg_mu"):
             raise RuntimeError("Prior background has not been set. Call `set_bkg` beforehand.")
 
-        return (jnp.asarray(numpyro.sample("bkg", dist.Normal(prior.bkg_mu, prior.bkg_sigma))))
+        return jnp.asarray(numpyro.sample("bkg", dist.Normal(prior.bkg_mu, prior.bkg_sigma)))
 
     def predict(self, prior: Prior, posterior: Posterior) -> NDArray:
         return posterior.merge_chains("bkg")[:, None]
@@ -215,8 +214,7 @@ class ConstantBackground(Background):
 # Theoretical future cirrus/other foreground model
 # class CirrusForeground(Background):
 
-
-# Single band version of the original sp_matmul
+##### Fitting Methods
 def jax_sparse_matmul(prior: Prior, src_f: jax.Array) -> jax.Array:
     """
     Sparse matrix multiplication of the pointing matrix with the source fluxes.
@@ -224,30 +222,33 @@ def jax_sparse_matmul(prior: Prior, src_f: jax.Array) -> jax.Array:
     Returns the flux contributed by all sources to each map pixel.
     Single band version of the original sp_matmul, and already within jax!
     """
-    # Define a pointing_matrix property in prior?
     return jax.ops.segment_sum(prior.amat_data * src_f[prior.amat_col],
                                prior.amat_row,
                                prior.npix)
 
 
 def xid_model(prior: Prior,
+              *,
               flux_sampler: FluxSampler,
-              backgrounds: Sequence[Background], # At some point this will have to be a list of bksg to allow both a constant and cirrus etc
+              backgrounds: Sequence[Background],
               noise_model: NoiseModel,
               ) -> None:
+    """
+    Numpyro model for XID+: source map plus backgrounds, scored by the chosen noise model.
+    """
     model_map = jax_sparse_matmul(prior, flux_sampler(prior))
 
-    for background in backgrounds: #probabaly check whether its a sequence, or if its just one thing
+    for background in backgrounds:
         model_map = model_map + background(prior)
 
     noise_model(prior, model_map)
 
 
 def fit(prior: Prior,
-        flux_sampler: FluxSampler,
-        backgrounds: Sequence[Background],
-        noise_model: NoiseModel,
         *,
+        flux_sampler: FluxSampler,
+        backgrounds: Background|Sequence[Background],
+        noise_model: NoiseModel,
         num_warmup: int = 1000,
         num_samples: int = 1000,
         num_chains: int = 4,
@@ -256,9 +257,21 @@ def fit(prior: Prior,
         progress_bar: bool = True,
         extra_fields: tuple[str, ...] = (),
         ) -> Posterior:
+    """
+    Fit the source fluxes, backgrounds, and noise of a single map with NUTS.
+    """
     if not hasattr(prior, "amat_data"):
         raise RuntimeError("Pointing matrix has not been computed. "
                            "Call `compute_pointing_matrix` beforehand.")
+
+    if isinstance(backgrounds, Background):
+        backgrounds = (backgrounds, )
+    else:
+        backgrounds = tuple(backgrounds)
+
+    for bkg in backgrounds:
+        if not isinstance(bkg, Background):
+            raise TypeError("`backgrounds` must be a Background or a sequence of them.")
 
     nuts_kernel = NUTS(xid_model, init_strategy = numpyro.infer.init_to_median(num_samples = 100))
     rng_key = jax.random.PRNGKey(seed)
@@ -277,9 +290,9 @@ def fit(prior: Prior,
 
     mcmc.run(rng_key,
              prior,
-             flux_sampler,
-             backgrounds,
-             noise_model,
+             flux_sampler = flux_sampler,
+             backgrounds = backgrounds,
+             noise_model = noise_model,
              extra_fields = extra_fields)
 
     return Posterior.from_numpyro(mcmc,
